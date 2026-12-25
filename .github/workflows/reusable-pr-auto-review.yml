@@ -1,0 +1,281 @@
+name: Reusable Automated PR Review
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: Path to repo-specific PR risk config JSON
+        type: string
+        default: .github/pr-risk-config.json
+      node_version:
+        description: Node.js version to run the review scripts
+        type: string
+        default: '22'
+      enable_ai_review:
+        description: Run optional Google Gemini API review in GitHub Actions (false for free mechanical-only mode)
+        type: boolean
+        default: false
+      model_low:
+        description: Optional override for LOW risk tier AI model
+        type: string
+        default: ''
+      model_medium:
+        description: Optional override for MEDIUM risk tier AI model
+        type: string
+        default: ''
+      model_high:
+        description: Optional override for HIGH risk tier AI model
+        type: string
+        default: ''
+      auto_ready_label:
+        description: Label applied when LOW risk mechanical + AI gates pass
+        type: string
+        default: pr:auto-ready
+      kit_repository:
+        description: Optional owner/repo hosting scripts/pr-risk-gate.mjs and scripts/pr-ai-review.mjs
+        type: string
+        default: ''
+      kit_ref:
+        description: Ref (branch, tag, or full commit SHA) of kit_repository to check out
+        type: string
+        default: main
+    secrets:
+      GOOGLE_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout shared PR review kit
+        if: inputs.kit_repository != '' && inputs.kit_repository != github.repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.kit_repository }}
+          ref: ${{ inputs.kit_ref }}
+          path: .pr-review-kit-external
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve review kit script directory
+        id: kit
+        env:
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          KIT_REPO: ${{ inputs.kit_repository }}
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          KIT_OUT="${RUNNER_TEMP_DIR}/pr-review-kit/scripts"
+          if [ -n "${KIT_REPO}" ] && [ "${KIT_REPO}" != "${CURRENT_REPO}" ]; then
+            if [ ! -f ".pr-review-kit-external/scripts/pr-risk-gate.mjs" ] || [ ! -f ".pr-review-kit-external/scripts/pr-ai-review.mjs" ]; then
+              echo "Trusted external kit scripts missing in ${KIT_REPO}." >&2
+              exit 1
+            fi
+            mkdir -p "${KIT_OUT}"
+            cp .pr-review-kit-external/scripts/pr-risk-gate.mjs "${KIT_OUT}/pr-risk-gate.mjs"
+            cp .pr-review-kit-external/scripts/pr-ai-review.mjs "${KIT_OUT}/pr-ai-review.mjs"
+            rm -rf .pr-review-kit-external
+            echo "dir=${KIT_OUT}" >> "$GITHUB_OUTPUT"
+          elif git cat-file -e "${PR_BASE_SHA}:scripts/pr-risk-gate.mjs" 2>/dev/null && git cat-file -e "${PR_BASE_SHA}:scripts/pr-ai-review.mjs" 2>/dev/null; then
+            mkdir -p "${KIT_OUT}"
+            git show "${PR_BASE_SHA}:scripts/pr-risk-gate.mjs" > "${KIT_OUT}/pr-risk-gate.mjs"
+            git show "${PR_BASE_SHA}:scripts/pr-ai-review.mjs" > "${KIT_OUT}/pr-ai-review.mjs"
+            echo "dir=${KIT_OUT}" >> "$GITHUB_OUTPUT"
+          else
+            echo "Trusted review kit scripts not found in base commit ${PR_BASE_SHA}; refusing to execute PR-head scripts." >&2
+            exit 1
+          fi
+
+      - name: Run mechanical PR risk gate
+        id: gate
+        env:
+          KIT_DIR: ${{ steps.kit.outputs.dir }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+        run: |
+          set +e
+          node "${KIT_DIR}/pr-risk-gate.mjs" \
+            --base "${PR_BASE_SHA}" \
+            --head "${PR_HEAD_SHA}" \
+            --config "${CONFIG_PATH}" \
+            --trust-base-config \
+            --json > /tmp/pr-gate.json
+          GATE_RC=$?
+          node "${KIT_DIR}/pr-risk-gate.mjs" \
+            --base "${PR_BASE_SHA}" \
+            --head "${PR_HEAD_SHA}" \
+            --config "${CONFIG_PATH}" \
+            --trust-base-config \
+            --markdown > /tmp/pr-gate.md
+          echo "rc=${GATE_RC}" >> "$GITHUB_OUTPUT"
+          TIER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("/tmp/pr-gate.json","utf8")).risk.tier)')
+          VERDICT=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("/tmp/pr-gate.json","utf8")).verdict)')
+          echo "tier=${TIER}" >> "$GITHUB_OUTPUT"
+          echo "verdict=${VERDICT}" >> "$GITHUB_OUTPUT"
+
+      - name: Run tiered 2nd-model PR review
+        id: ai_review
+        if: inputs.enable_ai_review && steps.gate.outputs.verdict == 'PASS'
+        env:
+          KIT_DIR: ${{ steps.kit.outputs.dir }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          AI_MODEL_LOW: ${{ inputs.model_low }}
+          AI_MODEL_MEDIUM: ${{ inputs.model_medium }}
+          AI_MODEL_HIGH: ${{ inputs.model_high }}
+        run: |
+          node "${KIT_DIR}/pr-ai-review.mjs" \
+            --gate /tmp/pr-gate.json \
+            --out /tmp/ai-review.json \
+            --base "${PR_BASE}" \
+            --head "${PR_HEAD}" \
+            --config "${CONFIG_PATH}" \
+            --trust-base-config
+          AI_VERDICT=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("/tmp/ai-review.json","utf8")).verdict)')
+          echo "verdict=${AI_VERDICT}" >> "$GITHUB_OUTPUT"
+
+      - name: Post inline review comments and sticky PR summary
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          AUTO_READY_LABEL: ${{ inputs.auto_ready_label }}
+          ENABLE_AI_REVIEW: ${{ inputs.enable_ai_review }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- automated-pr-review -->';
+            const gateMd = fs.readFileSync('/tmp/pr-gate.md', 'utf8').trim();
+            const gate = JSON.parse(fs.readFileSync('/tmp/pr-gate.json', 'utf8'));
+            const aiEnabled = process.env.ENABLE_AI_REVIEW === 'true';
+            const ai = fs.existsSync('/tmp/ai-review.json')
+              ? JSON.parse(fs.readFileSync('/tmp/ai-review.json', 'utf8'))
+              : !aiEnabled
+                ? {
+                    provider: 'mechanical-only',
+                    tier: gate.risk.tier,
+                    verdict: 'DELEGATED',
+                    summary: 'GitHub Actions ran the free mechanical risk gate only; AI review is delegated externally.',
+                    findings: [],
+                    inlineComments: [],
+                    diffTruncated: false,
+                  }
+                : {
+                    provider: 'skipped',
+                    tier: gate.risk.tier,
+                    verdict: 'BLOCK',
+                    summary: 'AI review skipped because the mechanical PR risk gate blocked this PR.',
+                    findings: [],
+                    inlineComments: [],
+                    diffTruncated: false,
+                  };
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            const commit_id = context.payload.pull_request.head.sha;
+
+            let postedInline = 0;
+            if (Array.isArray(ai.inlineComments) && ai.inlineComments.length > 0) {
+              const existingReviews = await github.paginate(github.rest.pulls.listReviewComments, {
+                owner,
+                repo,
+                pull_number,
+                per_page: 100,
+              });
+              const existingKeys = new Set(
+                existingReviews.map((c) => `${c.path}:${c.line || c.original_line}:${(c.body || '').slice(0, 60)}`)
+              );
+              const freshComments = ai.inlineComments.filter(
+                (c) => !existingKeys.has(`${c.path}:${c.line}:${c.body.slice(0, 60)}`)
+              );
+              if (freshComments.length > 0) {
+                try {
+                  await github.rest.pulls.createReview({
+                    owner,
+                    repo,
+                    pull_number,
+                    commit_id,
+                    event: 'COMMENT',
+                    body: 'Automated inline review findings (see summary comment for full gate report).',
+                    comments: freshComments,
+                  });
+                  postedInline = freshComments.length;
+                } catch (err) {
+                  core.warning(`Inline review comments skipped (${err.message}); all findings remain in sticky summary.`);
+                }
+              }
+            }
+
+            const findingsMd = ai.findings && ai.findings.length
+              ? ai.findings.map((f) => `- ${f}`).join('\n')
+              : '- No blocking findings.';
+            const notes = [];
+            if (postedInline > 0) notes.push(`Posted ${postedInline} inline review comment(s).`);
+            if (ai.diffTruncated) notes.push('Filtered diff exceeded 48k chars and was truncated (auto-escalated).');
+
+            const body = [
+              marker,
+              gateMd,
+              '',
+              `### 2nd-Model Automated Review: **${ai.verdict}** (\`${ai.provider}\`, tier \`${ai.tier}\`)`,
+              ai.summary,
+              '',
+              '**Findings:**',
+              findingsMd,
+              ...(notes.length ? ['', `_${notes.join(' ')}_`] : []),
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: pull_number,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => c.user?.type === 'Bot' && (c.body || '').includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
+            }
+
+            const label = process.env.AUTO_READY_LABEL;
+            if (label) {
+              const autoReady = gate.verdict === 'PASS' && gate.risk.tier === 'LOW' && ai.verdict === 'PASS';
+              if (autoReady) {
+                await github.rest.issues.addLabels({ owner, repo, issue_number: pull_number, labels: [label] }).catch(() => {});
+              } else {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: pull_number, name: label }).catch(() => {});
+              }
+            }
+
+      - name: Enforce mechanical and reviewer gates
+        env:
+          GATE_VERDICT: ${{ steps.gate.outputs.verdict }}
+          AI_VERDICT: ${{ steps.ai_review.outputs.verdict }}
+        run: |
+          if [ "${GATE_VERDICT}" != "PASS" ]; then
+            echo "Mechanical PR risk gate blocked this PR."
+            exit 1
+          fi
+          if [ "${AI_VERDICT}" = "BLOCK" ]; then
+            echo "Independent 2nd-model reviewer blocked this PR."
+            exit 1
+          fi
