@@ -29,6 +29,10 @@ export const DEFAULT_CONFIG = {
     '(^|/)__tests__/',
     '\\.(test|spec)\\.[cm]?[jt]sx?$',
   ],
+  uiPathPatterns: [
+    '\\.(tsx|jsx|vue|svelte|css|scss|html)$',
+    '(^|/)(components|pages|views|styles|public|assets)/',
+  ],
   excludeFromAiDiff: [
     'package-lock.json',
     'pnpm-lock.yaml',
@@ -81,6 +85,7 @@ function mergeConfig(raw) {
     mediumRiskPatterns: raw.mediumRiskPatterns ?? DEFAULT_CONFIG.mediumRiskPatterns,
     codePathPatterns: raw.codePathPatterns ?? DEFAULT_CONFIG.codePathPatterns,
     testPathPatterns: raw.testPathPatterns ?? DEFAULT_CONFIG.testPathPatterns,
+    uiPathPatterns: raw.uiPathPatterns ?? DEFAULT_CONFIG.uiPathPatterns,
     excludeFromAiDiff: raw.excludeFromAiDiff ?? DEFAULT_CONFIG.excludeFromAiDiff,
     maxCodeLines: typeof raw.maxCodeLines === 'number' ? raw.maxCodeLines : DEFAULT_CONFIG.maxCodeLines,
   };
@@ -273,15 +278,35 @@ export function checkTestCoupling(files, config = DEFAULT_CONFIG) {
   };
 }
 
-export function evaluatePrDiff({ files, diffText, config = DEFAULT_CONFIG }) {
+export function checkVisualProof(files, prBody = '', config = DEFAULT_CONFIG) {
+  const uiRes = compilePatterns(config.uiPathPatterns);
+  const testRes = compilePatterns(config.testPathPatterns);
+  const touchedUi = files.filter((f) => uiRes.some((re) => re.test(f)) && !isTestFile(f, testRes));
+  const hasCommittedVisual = files.some((f) => /\.(png|jpe?g|webp|gif|svg)$/i.test(f));
+  const hasBodyVisual = /!\[[^\]]*\]\([^)]+\)|<img\b|<video\b|```mermaid|https?:\/\/\S+\.(?:png|jpe?g|webp|gif|svg)\b/i.test(String(prBody || ''));
+  return {
+    touchedUiCount: touchedUi.length,
+    hasVisualProof: hasCommittedVisual || hasBodyVisual,
+    missingVisualProof: touchedUi.length > 0 && !(hasCommittedVisual || hasBodyVisual),
+  };
+}
+
+export function evaluatePrDiff({ files, diffText, config = DEFAULT_CONFIG, prBody = '' }) {
   const risk = classifyFiles(files, config);
   const { blockers, warnings, changedCodeLines } = scanAddedLines(diffText, config);
   const testCoupling = checkTestCoupling(files, config);
+  const visualProof = checkVisualProof(files, prBody, config);
 
   if (testCoupling.missingTests) {
     warnings.push({
       kind: 'missing-test-update',
       file: `${testCoupling.touchedCodeCount} code file(s) changed without test changes`,
+    });
+  }
+  if (visualProof.missingVisualProof) {
+    warnings.push({
+      kind: 'missing-visual-proof',
+      file: `${visualProof.touchedUiCount} UI/visual file(s) changed without screenshot, image, or Mermaid diagram in PR body`,
     });
   }
   if (changedCodeLines > (config.maxCodeLines ?? 500)) {
@@ -292,7 +317,7 @@ export function evaluatePrDiff({ files, diffText, config = DEFAULT_CONFIG }) {
   }
 
   const verdict = blockers.length > 0 ? 'BLOCK' : 'PASS';
-  return { verdict, risk, blockers, warnings, changedCodeLines, testCoupling };
+  return { verdict, risk, blockers, warnings, changedCodeLines, testCoupling, visualProof };
 }
 
 export function formatMarkdown(report) {
@@ -327,6 +352,7 @@ function runCli(argv) {
   let mode = 'json';
   let configPath = '.github/pr-risk-config.json';
   let trustBaseConfig = false;
+  let prBodyFile = '';
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--base' && argv[i + 1]) {
       base = argv[i + 1];
@@ -337,6 +363,9 @@ function runCli(argv) {
     } else if (argv[i] === '--config' && argv[i + 1]) {
       configPath = argv[i + 1];
       i += 1;
+    } else if (argv[i] === '--pr-body-file' && argv[i + 1]) {
+      prBodyFile = argv[i + 1];
+      i += 1;
     } else if (argv[i] === '--trust-base-config') {
       trustBaseConfig = true;
     } else if (argv[i] === '--markdown') {
@@ -345,12 +374,15 @@ function runCli(argv) {
       mode = 'json';
     }
   }
+  const prBody = prBodyFile && fs.existsSync(prBodyFile)
+    ? fs.readFileSync(prBodyFile, 'utf8')
+    : process.env.PR_BODY || '';
   const config = loadConfig(configPath, trustBaseConfig ? base : '');
   const range = `${base}...${head}`;
   const filesRaw = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', '-z', '--name-only', range], { encoding: 'utf8' });
   const files = filesRaw.split('\0').filter(Boolean);
   const diffText = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', '--unified=0', range], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
-  const report = evaluatePrDiff({ files, diffText, config });
+  const report = evaluatePrDiff({ files, diffText, config, prBody });
   process.stdout.write(`${mode === 'markdown' ? formatMarkdown(report) : JSON.stringify(report, null, 2)}\n`);
   if (report.verdict !== 'PASS') process.exit(1);
 }

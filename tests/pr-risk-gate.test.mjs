@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_CONFIG,
   checkTestCoupling,
+  checkVisualProof,
   classifyFiles,
   evaluatePrDiff,
   formatMarkdown,
@@ -17,6 +18,10 @@ import {
   resolveFinalVerdict,
   selectModelForTier,
 } from '../scripts/pr-ai-review.mjs';
+import {
+  buildGitHubVisualMarkdown,
+  buildVisualHtmlReport,
+} from '../scripts/pr-visual-report.mjs';
 
 test('classifies low-risk documentation and asset edits as LOW', () => {
   const risk = classifyFiles(['docs/guide.md', 'assets/logo.svg'], DEFAULT_CONFIG);
@@ -238,4 +243,65 @@ test('redacts full multi-line PEM blocks and preserves deleted file paths in cod
   ].join('\n');
   const { changedCodeLines } = scanAddedLines(deletedSnapDiff, DEFAULT_CONFIG);
   assert.equal(changedCodeLines, 0);
+});
+
+test('flags UI edits missing visual proof and clears warning with image, Mermaid, or committed asset', () => {
+  const missing = checkVisualProof(['src/components/Hero.tsx'], 'Updated button spacing.', DEFAULT_CONFIG);
+  assert.equal(missing.missingVisualProof, true);
+
+  const warned = evaluatePrDiff({
+    files: ['src/components/Hero.tsx'],
+    diffText: '+++ b/src/components/Hero.tsx\n+<button>Go</button>\n',
+    config: DEFAULT_CONFIG,
+    prBody: 'Updated button spacing.',
+  });
+  assert.ok(warned.warnings.some((w) => w.kind === 'missing-visual-proof'));
+
+  const withScreenshot = checkVisualProof(['src/components/Hero.tsx'], '![After](https://example.com/after.png)', DEFAULT_CONFIG);
+  assert.equal(withScreenshot.missingVisualProof, false);
+
+  const withMermaid = checkVisualProof(['src/components/Hero.tsx'], '```mermaid\nflowchart LR\n  A-->B\n```', DEFAULT_CONFIG);
+  assert.equal(withMermaid.missingVisualProof, false);
+
+  const withAsset = checkVisualProof(['src/components/Hero.tsx', 'public/hero.png'], 'Asset update', DEFAULT_CONFIG);
+  assert.equal(withAsset.missingVisualProof, false);
+});
+
+test('builds GitHub HTML Before/After image table and Mermaid impact graph', () => {
+  const md = buildGitHubVisualMarkdown({
+    repo: 'acme/web',
+    baseSha: '1111111222222233333333',
+    headSha: '4444444555555566666666',
+    files: ['src/ui/card.tsx', 'docs/guide.md', 'assets/banner.png'],
+    imageChanges: [{ status: 'M', path: 'assets/banner.png' }],
+    gate: { verdict: 'PASS', risk: { tier: 'MEDIUM' }, changedCodeLines: 42, visualProof: { hasVisualProof: true, missingVisualProof: false } },
+    runUrl: 'https://github.com/acme/web/actions/runs/99',
+  });
+  assert.match(md, /<table>/);
+  assert.match(md, /Visual Changes \(1 image\(s\)\)/);
+  assert.match(md, /Before assets\/banner\.png/);
+  assert.match(md, /After assets\/banner\.png/);
+  assert.match(md, /```mermaid/);
+  assert.match(md, /pr-visual-report/);
+});
+
+test('escapes untrusted HTML and embeds SVG safely as base64 img in HTML report', () => {
+  const xssTitle = '<script>alert(1)</script> Feature';
+  const svgUri = `data:image/svg+xml;base64,${Buffer.from('<svg onload="alert(1)"></svg>').toString('base64')}`;
+  const html = buildVisualHtmlReport({
+    title: xssTitle,
+    prNumber: 7,
+    repo: 'acme/web',
+    baseSha: '1111111',
+    headSha: '2222222',
+    gate: { verdict: 'PASS', risk: { tier: 'LOW', high: [], medium: [] }, blockers: [], warnings: [], changedCodeLines: 12, visualProof: { hasVisualProof: true, missingVisualProof: false } },
+    ai: { verdict: 'PASS', provider: 'test', summary: 'Clean <b>ok</b>', findings: ['<img src=x onerror=alert(1)>'] },
+    files: ['assets/icon.svg'],
+    galleryItems: [{ kind: 'diff', path: 'assets/icon.svg', beforeUri: '', afterUri: svgUri }],
+  });
+  assert.equal(html.includes('<script>alert(1)</script>'), false);
+  assert.equal(html.includes('<svg onload='), false);
+  assert.equal(html.includes('<img src=x onerror=alert(1)>'), false);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(html, /data:image\/svg\+xml;base64,/);
 });

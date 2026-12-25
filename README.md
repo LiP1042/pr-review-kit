@@ -7,8 +7,13 @@ Reusable GitHub Actions mechanical PR risk gate with optional tiered Gemini 4 au
 - **Mechanical Risk Gate (`scripts/pr-risk-gate.mjs`):**
   - Classifies PRs into `LOW` / `MEDIUM` / `HIGH` using trusted base-commit config (`.github/pr-risk-config.json`).
   - Blocks added secrets (`private-key`, `github-token`, `github-pat`, `openai-key`, `anthropic-key`, `google-api-key`), merge conflict markers, and focused test calls.
-  - Warns on skipped tests, type/lint suppressions, `|| true` in workflows/tests, code edits without test updates, and oversized PRs (`maxCodeLines`).
+  - Warns on skipped tests, type/lint suppressions, `|| true` in workflows/tests, code edits without test updates, UI edits without visual proof (`missing-visual-proof`), and oversized PRs (`maxCodeLines`).
   - Uses `git -c core.quotepath=false diff -z`, strict hunk tracking against header spoofing, and preserves original paths for deleted files.
+- **Visual HTML PR Report & Gallery (`scripts/pr-visual-report.mjs`):**
+  - Renders a self-contained, zero-script light/dark HTML5 report (`pr-visual-report.html`) uploaded as a 14-day workflow artifact.
+  - Embeds Before/After HTML `<table>` image diffs for changed `.png`/`.jpg`/`.webp`/`.gif`/`.svg` assets (and optional captured screenshots via `screenshots_dir`).
+  - Adds a compact KPI HTML table and collapsible Mermaid module-impact graph directly to the sticky PR comment.
+  - Escapes all untrusted text and renders SVGs exclusively via `<img src="data:image/svg+xml;base64,...">` (never raw inline `<svg>`).
 - **Optional Tiered AI Reviewer (`scripts/pr-ai-review.mjs`):**
   - Disabled by default (`enable_ai_review: false`) for 100% free mechanical-only mode.
   - When enabled with `GOOGLE_API_KEY`: `LOW` → `gemini-4-hydrogen`, `MEDIUM` → `gemini-4-helium`, `HIGH` → `gemini-4-carbon`.
@@ -45,6 +50,7 @@ jobs:
       kit_ref: <FULL_COMMIT_SHA>
       config_path: .github/pr-risk-config.json
       enable_ai_review: false
+      screenshots_dir: ''
     secrets: inherit
 ```
 

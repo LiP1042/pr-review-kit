@@ -39,6 +39,10 @@ on:
         description: Ref (branch, tag, or full commit SHA) of kit_repository to check out
         type: string
         default: main
+      screenshots_dir:
+        description: Optional directory of captured PR screenshots to embed in the HTML visual report
+        type: string
+        default: ''
     secrets:
       GOOGLE_API_KEY:
         required: false
@@ -85,19 +89,21 @@ jobs:
         run: |
           KIT_OUT="${RUNNER_TEMP_DIR}/pr-review-kit/scripts"
           if [ -n "${KIT_REPO}" ] && [ "${KIT_REPO}" != "${CURRENT_REPO}" ]; then
-            if [ ! -f ".pr-review-kit-external/scripts/pr-risk-gate.mjs" ] || [ ! -f ".pr-review-kit-external/scripts/pr-ai-review.mjs" ]; then
+            if [ ! -f ".pr-review-kit-external/scripts/pr-risk-gate.mjs" ] || [ ! -f ".pr-review-kit-external/scripts/pr-ai-review.mjs" ] || [ ! -f ".pr-review-kit-external/scripts/pr-visual-report.mjs" ]; then
               echo "Trusted external kit scripts missing in ${KIT_REPO}." >&2
               exit 1
             fi
             mkdir -p "${KIT_OUT}"
             cp .pr-review-kit-external/scripts/pr-risk-gate.mjs "${KIT_OUT}/pr-risk-gate.mjs"
             cp .pr-review-kit-external/scripts/pr-ai-review.mjs "${KIT_OUT}/pr-ai-review.mjs"
+            cp .pr-review-kit-external/scripts/pr-visual-report.mjs "${KIT_OUT}/pr-visual-report.mjs"
             rm -rf .pr-review-kit-external
             echo "dir=${KIT_OUT}" >> "$GITHUB_OUTPUT"
-          elif git cat-file -e "${PR_BASE_SHA}:scripts/pr-risk-gate.mjs" 2>/dev/null && git cat-file -e "${PR_BASE_SHA}:scripts/pr-ai-review.mjs" 2>/dev/null; then
+          elif git cat-file -e "${PR_BASE_SHA}:scripts/pr-risk-gate.mjs" 2>/dev/null && git cat-file -e "${PR_BASE_SHA}:scripts/pr-ai-review.mjs" 2>/dev/null && git cat-file -e "${PR_BASE_SHA}:scripts/pr-visual-report.mjs" 2>/dev/null; then
             mkdir -p "${KIT_OUT}"
             git show "${PR_BASE_SHA}:scripts/pr-risk-gate.mjs" > "${KIT_OUT}/pr-risk-gate.mjs"
             git show "${PR_BASE_SHA}:scripts/pr-ai-review.mjs" > "${KIT_OUT}/pr-ai-review.mjs"
+            git show "${PR_BASE_SHA}:scripts/pr-visual-report.mjs" > "${KIT_OUT}/pr-visual-report.mjs"
             echo "dir=${KIT_OUT}" >> "$GITHUB_OUTPUT"
           else
             echo "Trusted review kit scripts not found in base commit ${PR_BASE_SHA}; refusing to execute PR-head scripts." >&2
@@ -111,6 +117,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CONFIG_PATH: ${{ inputs.config_path }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set +e
           node "${KIT_DIR}/pr-risk-gate.mjs" \
@@ -154,6 +161,49 @@ jobs:
             --trust-base-config
           AI_VERDICT=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("/tmp/ai-review.json","utf8")).verdict)')
           echo "verdict=${AI_VERDICT}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate visual PR report (HTML + GitHub gallery)
+        id: visual_report
+        if: always() && steps.gate.outcome == 'success'
+        env:
+          KIT_DIR: ${{ steps.kit.outputs.dir }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO_NAME: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          SCREENSHOTS_DIR: ${{ inputs.screenshots_dir }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          AI_ARG=""
+          if [ -f /tmp/ai-review.json ]; then
+            AI_ARG="--ai /tmp/ai-review.json"
+          fi
+          node "${KIT_DIR}/pr-visual-report.mjs" \
+            --gate /tmp/pr-gate.json \
+            ${AI_ARG} \
+            --base "${PR_BASE_SHA}" \
+            --head "${PR_HEAD_SHA}" \
+            --repo "${REPO_NAME}" \
+            --pr-number "${PR_NUMBER}" \
+            --pr-title "${PR_TITLE}" \
+            --screenshots-dir "${SCREENSHOTS_DIR}" \
+            --run-url "${RUN_URL}" \
+            --html-out /tmp/pr-visual-report.html \
+            --md-out /tmp/pr-visual.md
+          if [ -s /tmp/pr-visual-report.html ]; then
+            echo "html_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "html_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload visual PR HTML report
+        if: always() && steps.visual_report.outputs.html_ready == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-visual-report
+          path: /tmp/pr-visual-report.html
+          retention-days: 14
 
       - name: Post inline review comments and sticky PR summary
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
@@ -231,9 +281,13 @@ jobs:
             if (postedInline > 0) notes.push(`Posted ${postedInline} inline review comment(s).`);
             if (ai.diffTruncated) notes.push('Filtered diff exceeded 48k chars and was truncated (auto-escalated).');
 
+            const visualMd = fs.existsSync('/tmp/pr-visual.md')
+              ? fs.readFileSync('/tmp/pr-visual.md', 'utf8').trim()
+              : '';
             const body = [
               marker,
               gateMd,
+              ...(visualMd ? ['', visualMd] : []),
               '',
               `### 2nd-Model Automated Review: **${ai.verdict}** (\`${ai.provider}\`, tier \`${ai.tier}\`)`,
               ai.summary,

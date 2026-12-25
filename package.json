@@ -1,7 +1,7 @@
 {
   "name": "pr-review-kit",
-  "version": "1.0.0",
-  "description": "Reusable GitHub Actions mechanical PR risk gate and optional tiered Gemini 4 reviewer",
+  "version": "1.1.0",
+  "description": "Reusable GitHub Actions mechanical PR risk gate, visual HTML PR report, and optional tiered Gemini 4 reviewer",
   "type": "module",
   "engines": {
     "node": ">=22"
